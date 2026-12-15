@@ -54,6 +54,7 @@ input:focus,select:focus,textarea:focus{border-color:var(--accent)}
 .acts a,.acts button{flex:1;text-align:center;padding:9px 6px;font-size:13px;border-radius:10px;background:var(--card2);color:var(--text);text-decoration:none;border:0}
 .acts a.buy{background:linear-gradient(90deg,var(--accent),var(--accent2));color:#1a1030;font-weight:700}
 .drop{color:var(--ok);font-size:12px;font-weight:700}.rise{color:var(--danger);font-size:12px;font-weight:700}
+.desc{font-size:12px;color:var(--muted);line-height:1.35;display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden}
 .empty{text-align:center;color:var(--muted);padding:50px 10px}
 .empty .big{font-size:54px}
 .overlay{position:fixed;inset:0;background:rgba(5,2,15,.7);display:none;align-items:flex-end;justify-content:center;z-index:20}
@@ -126,6 +127,8 @@ label{display:block;font-size:12px;color:var(--muted);margin:10px 0 4px}
   <div class="status" id="fStatus" style="margin-top:6px"></div>
   <label>Name</label>
   <input id="fTitle" type="text" placeholder="Product name">
+  <label>Description</label>
+  <textarea id="fDesc" rows="3" placeholder="Short description (fills automatically)"></textarea>
   <label>Image link (optional – fills automatically when possible)</label>
   <input id="fImage" type="url" placeholder="https://…jpg">
   <div class="row" style="margin-top:0">
@@ -156,6 +159,12 @@ label{display:block;font-size:12px;color:var(--muted);margin:10px 0 4px}
   <p class="small">Your list is saved on this device automatically. Use cloud sync (☁️) to see the same list on your phone and website.</p>
   <div class="btns"><button id="btnExport">⬇️ Save backup file</button><button id="btnImport">⬆️ Load backup file</button></div>
   <input type="file" id="importFile" accept="application/json" style="display:none">
+  <label>Gemini key (for live prices &amp; descriptions)</label>
+  <input id="gKey" type="password" placeholder="Paste your Gemini key (starts with AIza…)" autocomplete="off">
+  <label>Gemini model name</label>
+  <input id="gModel" type="text" placeholder="gemini-3.8-flash">
+  <div class="btns"><button id="gSave" class="primary">Save Gemini</button><button id="gTest">Test</button></div>
+  <p class="small" id="gMsg">The key stays only on this device. It is never uploaded to GitHub.</p>
   <div class="btns"><button id="btnCats">🏷️ Manage categories</button></div>
   <div class="btns"><button id="setDone" class="primary">Close</button></div>
 </div></div>
@@ -250,7 +259,7 @@ function parsePrice(t){
   return n>0&&n<1e8?n:null;
 }
 async function fetchMeta(url){
-  const out={title:"",image:"",price:null};
+  const out={title:"",image:"",price:null,desc:""};
   try{
     const ctl=new AbortController();const to=setTimeout(()=>ctl.abort(),20000);
     const site=siteOf(url);
@@ -268,10 +277,50 @@ async function fetchMeta(url){
       t=t.replace(/^Amazon\.(in|com)\s*:\s*/i,"").replace(/\s*:\s*Amazon\.(in|com).*$/i,"").replace(/\s*\|\s*Flipkart\.com\s*$/i,"").replace(/\s*-\s*Buy .* online at best price.*$/i,"").trim();
       if(!genericTitle(t))out.title=t;
       out.price=parsePrice(j.data.price)||parsePrice(j.data.price2);
+      out.desc=(j.data.description||"").trim();
       const im=j.data.image&&j.data.image.url;
       if(im&&!/logo|sprite|favicon/i.test(im))out.image=im;
     }
   }catch(e){}
+  return out;
+}
+
+/* ---------- Gemini helper (optional) ---------- */
+const GK="dreamlist.gemini";
+function gcfg(){try{return Object.assign({key:"",model:"gemini-3.8-flash"},JSON.parse(localStorage.getItem(GK))||{})}catch(e){return {key:"",model:"gemini-3.8-flash"}}}
+let gemError="";
+async function geminiLookup(url){
+  const c=gcfg();if(!c.key)return null;
+  gemError="";
+  const prompt="Open this shopping page: "+url+"\nFind the product's CURRENT selling price in Indian rupees, its full name, and a short 1-2 sentence description (key features). If the page itself is blocked, use Google Search to find the current price of the same product on the same store.\nReply with ONLY a JSON object, nothing else: {\"title\":\"\",\"description\":\"\",\"price\":<number or null>,\"image\":\"<direct product image URL or empty>\"}. price must be a plain number with no symbols or commas.";
+  const call=async(tools)=>{
+    const ctl=new AbortController();const to=setTimeout(()=>ctl.abort(),50000);
+    try{
+      return await fetch("https://generativelanguage.googleapis.com/v1beta/models/"+encodeURIComponent(c.model)+":generateContent?key="+encodeURIComponent(c.key),
+        {method:"POST",headers:{"Content-Type":"application/json"},signal:ctl.signal,body:JSON.stringify({contents:[{parts:[{text:prompt}]}],tools})});
+    }finally{clearTimeout(to)}
+  };
+  try{
+    let r=await call([{url_context:{}},{google_search:{}}]);
+    if(!r.ok&&r.status===400)r=await call([{url_context:{}}]);
+    const j=await r.json();
+    if(!r.ok){gemError=(j.error&&j.error.message)||("Error "+r.status);return null}
+    const t=((j.candidates&&j.candidates[0]&&j.candidates[0].content&&j.candidates[0].content.parts)||[]).map(p=>p.text||"").join("");
+    const m=t.match(/\{[\s\S]*\}/);if(!m){gemError="Gemini gave no answer";return null}
+    const o=JSON.parse(m[0]);
+    return {title:(o.title||"").trim(),desc:(o.description||"").trim(),price:parsePrice(o.price),image:/^https?:\/\//.test(o.image||"")?o.image:""};
+  }catch(e){gemError=String(e&&e.message||e);return null}
+}
+async function shotUrl(url){
+  try{
+    const r=await fetch("https://api.microlink.io/?screenshot=true&meta=false&url="+encodeURIComponent(url));
+    const j=await r.json();return (j.data&&j.data.screenshot&&j.data.screenshot.url)||"";
+  }catch(e){return ""}
+}
+async function smartFetch(url){
+  const [m,g]=await Promise.all([fetchMeta(url),geminiLookup(url)]);
+  const out={title:(g&&g.title)||m.title,desc:(g&&g.desc)||m.desc,price:(g&&g.price)||m.price,image:m.image||(g&&g.image)||"",viaGemini:!!(g&&g.price)};
+  if(!out.image)out.image=await shotUrl(url);
   return out;
 }
 
@@ -326,7 +375,8 @@ function renderGrid(){
         ${i.price?`<div class="price">${money(i.price)}${i.price0&&i.price<i.price0?` <span class="drop">↓ ${money(i.price0-i.price)}</span>`:(i.price0&&i.price>i.price0?` <span class="rise">↑ ${money(i.price-i.price0)}</span>`:"")}</div>
           <div class="note">${i.live?"● Live price":"Price you entered"} · ${ago(i.priceAt)}</div>`:`<div class="note">No price yet – tap ✏️ to add</div>`}
         <div class="cat">${c?`<span class="dot" style="background:${esc(c.color)}"></span>${esc(c.name)}`:"Uncategorised"}</div>
-        ${i.note?`<div class="note">${esc(i.note)}</div>`:""}
+        ${i.desc?`<div class="desc">${esc(i.desc)}</div>`:""}
+        ${i.note?`<div class="note">📝 ${esc(i.note)}</div>`:""}
         <div class="acts">
           <a class="buy" href="${esc(i.url)}" target="_blank" rel="noopener">Open ↗</a>
           <button data-a="done">${i.bought?"↩︎ Undo":"✔ Bought"}</button>
@@ -345,7 +395,8 @@ async function refreshPrices(onlyStale){
   refreshing=true;$("btnRefresh").textContent="⏳";
   let ok=0;
   for(const it of list){
-    const m=await fetchMeta(it.url);
+    const m=await smartFetch(it.url);
+    if(m.desc&&!it.desc)it.desc=m.desc;
     if(m.price){
       if(it.price0==null)it.price0=m.price;
       it.price=m.price;it.live=true;it.priceAt=Date.now();ok++;
@@ -373,7 +424,7 @@ function openItem(id,url){
   const it=id?state.items.find(i=>i.id===id):null;
   $("itemHead").textContent=it?"Edit item":"Add item";
   $("fUrl").value=it?it.url:(url||"");
-  $("fTitle").value=it?it.title:"";
+  $("fTitle").value=it?it.title:"";$("fDesc").value=it?(it.desc||""):"";
   $("fImage").value=it?(it.image||""):"";
   $("fPrice").value=it&&it.price?it.price:"";
   $("fNote").value=it?(it.note||""):"";
@@ -395,14 +446,20 @@ async function autoFetch(){
   if(guess&&!$("fTitle").value)$("fTitle").value=guess;
   renderPreview();
   $("fStatus").textContent="Getting product details…";
-  const m=await fetchMeta(url);
+  const m=await smartFetch(url);
   if(my!==fetchSeq)return;
   if(m.title)$("fTitle").value=m.title;
+  if(m.desc&&!$("fDesc").value)$("fDesc").value=m.desc;
   if(m.image&&!$("fImage").value)$("fImage").value=m.image;
   fetchedPrice=m.price;
   if(m.price&&!$("fPrice").value)$("fPrice").value=m.price;
   renderPreview();
-  $("fStatus").textContent=m.price?"Name, picture and live price filled in.":m.title||m.image?"Name and picture filled in. The shop didn't share its price – type it if you like.":(guess?"Name taken from the link. Add the picture/price yourself if you want.":"Couldn't read this page – type the name yourself.");
+  let msg;
+  if(m.price)msg="Picture, name, description and live price filled in."+(m.viaGemini?" (checked by Gemini)":"");
+  else if(gemError)msg="Gemini problem: "+gemError+" – you can type the price yourself.";
+  else if(m.title||m.image)msg="Name and picture filled in. The shop didn't share its price – type it if you like.";
+  else msg=guess?"Name taken from the link. Add the picture/price yourself if you want.":"Couldn't read this page – type the name yourself.";
+  $("fStatus").textContent=msg;
 }
 function saveItem(){
   const url=cleanUrl($("fUrl").value);
@@ -412,7 +469,7 @@ function saveItem(){
   const data={
     url,site:siteOf(url),
     title:$("fTitle").value.trim()||titleFromUrl(url)||"Untitled item",
-    image:$("fImage").value.trim(),
+    image:$("fImage").value.trim(),desc:$("fDesc").value.trim(),
     price:$("fPrice").value?Number($("fPrice").value):null,
     note:$("fNote").value.trim(),
     cat,star:$("fStar").checked
@@ -594,7 +651,11 @@ $("catNew").onclick=()=>{addCategory("");renderCatList();render();const ins=$("c
 $("catDone").onclick=()=>$("catOv").classList.remove("show");
 
 $("btnRefresh").onclick=()=>refreshPrices(false);
-$("btnSettings").onclick=()=>$("setOv").classList.add("show");
+$("btnSettings").onclick=()=>{const c=gcfg();$("gKey").value=c.key;$("gModel").value=c.model;$("setOv").classList.add("show")};
+$("gSave").onclick=()=>{try{localStorage.setItem(GK,JSON.stringify({key:$("gKey").value.trim(),model:$("gModel").value.trim()||"gemini-3.8-flash"}))}catch(e){}$("gMsg").textContent="Saved ✔";toast("Gemini saved")};
+$("gTest").onclick=async()=>{$("gSave").click();$("gMsg").textContent="Testing… (up to 30 seconds)";
+  const g=await geminiLookup("https://www.amazon.in/dp/B0CHX1W1XY");
+  $("gMsg").textContent=g?("Works ✔ — it found: "+(g.title||"a product")+(g.price?" at ₹"+g.price:"")):("Did not work: "+(gemError||"no answer"));};
 $("setDone").onclick=()=>$("setOv").classList.remove("show");
 $("btnCats").onclick=()=>{$("setOv").classList.remove("show");renderCatList();$("catOv").classList.add("show")};
 $("btnExport").onclick=exportData;
