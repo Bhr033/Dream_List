@@ -1,0 +1,6 @@
+{
+  "appId": "com.bhargava.dreamlist",
+  "appName": "Dream List",
+  "webDir": "www",
+  "server": { "androidScheme": "https" }
+}
