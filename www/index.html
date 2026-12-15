@@ -162,7 +162,7 @@ label{display:block;font-size:12px;color:var(--muted);margin:10px 0 4px}
   <label>Gemini key (for live prices &amp; descriptions)</label>
   <input id="gKey" type="password" placeholder="Paste your Gemini key (starts with AIza…)" autocomplete="off">
   <label>Gemini model name</label>
-  <input id="gModel" type="text" placeholder="gemini-3.8-flash">
+  <input id="gModel" type="text" placeholder="gemini-2.5-flash-lite">
   <div class="btns"><button id="gSave" class="primary">Save Gemini</button><button id="gTest">Test</button></div>
   <p class="small" id="gMsg">The key stays only on this device. It is never uploaded to GitHub.</p>
   <div class="btns"><button id="btnCats">🏷️ Manage categories</button></div>
@@ -287,29 +287,43 @@ async function fetchMeta(url){
 
 /* ---------- Gemini helper (optional) ---------- */
 const GK="dreamlist.gemini";
-function gcfg(){try{return Object.assign({key:"",model:"gemini-3.8-flash"},JSON.parse(localStorage.getItem(GK))||{})}catch(e){return {key:"",model:"gemini-3.8-flash"}}}
+function gcfg(){try{return Object.assign({key:"",model:"gemini-2.5-flash-lite"},JSON.parse(localStorage.getItem(GK))||{})}catch(e){return {key:"",model:"gemini-2.5-flash-lite"}}}
 let gemError="";
 async function geminiLookup(url){
   const c=gcfg();if(!c.key)return null;
   gemError="";
   const prompt="Open this shopping page: "+url+"\nFind the product's CURRENT selling price in Indian rupees, its full name, and a short 1-2 sentence description (key features). If the page itself is blocked, use Google Search to find the current price of the same product on the same store.\nReply with ONLY a JSON object, nothing else: {\"title\":\"\",\"description\":\"\",\"price\":<number or null>,\"image\":\"<direct product image URL or empty>\"}. price must be a plain number with no symbols or commas.";
-  const call=async(tools)=>{
+  const call=async(model,tools)=>{
     const ctl=new AbortController();const to=setTimeout(()=>ctl.abort(),50000);
     try{
-      return await fetch("https://generativelanguage.googleapis.com/v1beta/models/"+encodeURIComponent(c.model)+":generateContent?key="+encodeURIComponent(c.key),
+      return await fetch("https://generativelanguage.googleapis.com/v1beta/models/"+encodeURIComponent(model)+":generateContent?key="+encodeURIComponent(c.key),
         {method:"POST",headers:{"Content-Type":"application/json"},signal:ctl.signal,body:JSON.stringify({contents:[{parts:[{text:prompt}]}],tools})});
     }finally{clearTimeout(to)}
   };
-  try{
-    let r=await call([{url_context:{}},{google_search:{}}]);
-    if(!r.ok&&r.status===400)r=await call([{url_context:{}}]);
+  const parse=async(r)=>{
     const j=await r.json();
-    if(!r.ok){gemError=(j.error&&j.error.message)||("Error "+r.status);return null}
+    if(!r.ok){gemError=(j.error&&j.error.message)||("Error "+r.status);return {err:r.status}}
     const t=((j.candidates&&j.candidates[0]&&j.candidates[0].content&&j.candidates[0].content.parts)||[]).map(p=>p.text||"").join("");
-    const m=t.match(/\{[\s\S]*\}/);if(!m){gemError="Gemini gave no answer";return null}
+    const m=t.match(/\{[\s\S]*\}/);if(!m){gemError="Gemini gave no answer";return {err:0}}
     const o=JSON.parse(m[0]);
-    return {title:(o.title||"").trim(),desc:(o.description||"").trim(),price:parsePrice(o.price),image:/^https?:\/\//.test(o.image||"")?o.image:""};
-  }catch(e){gemError=String(e&&e.message||e);return null}
+    return {ok:{title:(o.title||"").trim(),desc:(o.description||"").trim(),price:parsePrice(o.price),image:/^https?:\/\//.test(o.image||"")?o.image:""}};
+  };
+  const models=[c.model,"gemini-2.5-flash-lite","gemini-2.5-flash"].filter((m,i,a)=>m&&a.indexOf(m)===i);
+  try{
+    for(const model of models){
+      // 1) read the page only (cheapest, works on the free plan)
+      let res=await parse(await call(model,[{url_context:{}}]));
+      if(res.err===429||res.err===404){continue}           // quota used up or model name wrong -> next model
+      if(res.err){return null}
+      if(res.ok&&res.ok.price){gemError="";return res.ok}
+      // 2) no price found -> let Gemini also use Google Search
+      const r2=await parse(await call(model,[{url_context:{}},{google_search:{}}]));
+      if(r2.ok){gemError="";return r2.ok}
+      if(r2.err===429||r2.err===404)continue;
+      return res.ok||null;
+    }
+  }catch(e){gemError=String(e&&e.message||e)}
+  return null;
 }
 async function shotUrl(url){
   try{
@@ -317,8 +331,8 @@ async function shotUrl(url){
     const j=await r.json();return (j.data&&j.data.screenshot&&j.data.screenshot.url)||"";
   }catch(e){return ""}
 }
-async function smartFetch(url){
-  const [m,g]=await Promise.all([fetchMeta(url),geminiLookup(url)]);
+async function smartFetch(url,useGemini=true){
+  const [m,g]=await Promise.all([fetchMeta(url),useGemini?geminiLookup(url):null]);
   const out={title:(g&&g.title)||m.title,desc:(g&&g.desc)||m.desc,price:(g&&g.price)||m.price,image:m.image||(g&&g.image)||"",viaGemini:!!(g&&g.price)};
   if(!out.image)out.image=await shotUrl(url);
   return out;
@@ -389,13 +403,15 @@ function renderGrid(){
 /* ---------- live price refresh ---------- */
 let refreshing=false;
 async function refreshPrices(onlyStale){
+  const useG=!onlyStale;
   if(refreshing)return;
   const list=state.items.filter(i=>!i.bought&&i.url&&(!onlyStale||!i.priceAt||Date.now()-i.priceAt>6*3600*1000));
   if(!list.length){if(!onlyStale)toast("Nothing to refresh");return}
   refreshing=true;$("btnRefresh").textContent="⏳";
   let ok=0;
   for(const it of list){
-    const m=await smartFetch(it.url);
+    const m=await smartFetch(it.url,useG);
+    if(useG)await new Promise(r=>setTimeout(r,4000));
     if(m.desc&&!it.desc)it.desc=m.desc;
     if(m.price){
       if(it.price0==null)it.price0=m.price;
@@ -652,7 +668,7 @@ $("catDone").onclick=()=>$("catOv").classList.remove("show");
 
 $("btnRefresh").onclick=()=>refreshPrices(false);
 $("btnSettings").onclick=()=>{const c=gcfg();$("gKey").value=c.key;$("gModel").value=c.model;$("setOv").classList.add("show")};
-$("gSave").onclick=()=>{try{localStorage.setItem(GK,JSON.stringify({key:$("gKey").value.trim(),model:$("gModel").value.trim()||"gemini-3.8-flash"}))}catch(e){}$("gMsg").textContent="Saved ✔";toast("Gemini saved")};
+$("gSave").onclick=()=>{try{localStorage.setItem(GK,JSON.stringify({key:$("gKey").value.trim(),model:$("gModel").value.trim()||"gemini-2.5-flash-lite"}))}catch(e){}$("gMsg").textContent="Saved ✔";toast("Gemini saved")};
 $("gTest").onclick=async()=>{$("gSave").click();$("gMsg").textContent="Testing… (up to 30 seconds)";
   const g=await geminiLookup("https://www.amazon.in/dp/B0CHX1W1XY");
   $("gMsg").textContent=g?("Works ✔ — it found: "+(g.title||"a product")+(g.price?" at ₹"+g.price:"")):("Did not work: "+(gemError||"no answer"));};
