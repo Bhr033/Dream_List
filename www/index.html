@@ -309,24 +309,26 @@ async function geminiLookup(url){
     return {ok:{title:(o.title||"").trim(),desc:(o.description||"").trim(),price:parsePrice(o.price),image:/^https?:\/\//.test(o.image||"")?o.image:""}};
   };
   const models=[c.model,"gemini-3.5-flash-lite","gemini-3.6-flash","gemini-3.8-flash","gemini-2.5-flash"].filter((m,i,a)=>m&&a.indexOf(m)===i);
+  let best=null,note="";
   try{
     for(const model of models){
-      // 1) read the page only (cheapest, works on the free plan)
-      let res=await parse(await call(model,[{url_context:{}}]));
-      if(res.err!==undefined&&res.err!==0){                 // quota used up / model retired -> try next model
-        if(/api key|API_KEY/i.test(gemError)&&!/quota/i.test(gemError))return null;
+      // 1) read the page only (cheapest)
+      const res=await parse(await call(model,[{url_context:{}}]));
+      if(res.err!==undefined){                       // model retired / no quota -> try the next model
+        if(/api key not valid|API_KEY_INVALID/i.test(gemError))return null;
         continue;
       }
-      if(res.err===0)continue;
-      if(res.ok&&res.ok.price){gemError="";return res.ok}
-      // 2) no price found -> let Gemini also use Google Search
+      best=res.ok;gemError="";
+      if(res.ok.price)return res.ok;
+      // 2) this model works but found no price -> let it also use Google Search
       const r2=await parse(await call(model,[{url_context:{}},{google_search:{}}]));
-      if(r2.ok){gemError="";return r2.ok}
-      if(r2.err!==undefined)continue;
-      return res.ok||null;
+      if(r2.ok){gemError="";return r2.ok.price?r2.ok:Object.assign({},best,{title:r2.ok.title||best.title,desc:r2.ok.desc||best.desc})}
+      note=/quota/i.test(gemError)?"Gemini read the page but it hides the price, and Google Search is over its free limit":gemError;
+      gemError=note;
+      break;                                          // no point trying other models for the same limit
     }
   }catch(e){gemError=String(e&&e.message||e)}
-  return null;
+  return best;
 }
 async function shotUrl(url){
   try{
@@ -674,7 +676,8 @@ $("btnSettings").onclick=()=>{const c=gcfg();$("gKey").value=c.key;$("gModel").v
 $("gSave").onclick=()=>{try{localStorage.setItem(GK,JSON.stringify({key:$("gKey").value.trim(),model:$("gModel").value.trim()||"gemini-3.5-flash-lite"}))}catch(e){}$("gMsg").textContent="Saved ✔";toast("Gemini saved")};
 $("gTest").onclick=async()=>{$("gSave").click();$("gMsg").textContent="Testing… (up to 30 seconds)";
   const g=await geminiLookup("https://www.amazon.in/dp/B0CHX1W1XY");
-  $("gMsg").textContent=g?("Works ✔ — it found: "+(g.title||"a product")+(g.price?" at ₹"+g.price:"")):("Did not work: "+(gemError||"no answer"));};
+  $("gMsg").textContent=!g?("Did not work: "+(gemError||"no answer")):(g.price?("Works ✔ — found: "+(g.title||"a product")+" at ₹"+g.price):("Connected ✔ (key is fine) but no price found. "+(gemError||"Amazon hid the price from Gemini.")));
+};
 $("setDone").onclick=()=>$("setOv").classList.remove("show");
 $("btnCats").onclick=()=>{$("setOv").classList.remove("show");renderCatList();$("catOv").classList.add("show")};
 $("btnExport").onclick=exportData;
